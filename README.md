@@ -55,7 +55,7 @@ Routes use the URL hash (`#/patients`, `#/tasks`, ...) so every page and refresh
   - adds facility admission rules (e.g. 24 h restraint-free) to the patient's checklist
   - books a doc-to-doc call in working hours when an acute rehab or LTCH medical director wants to discuss medical stability before accepting
   - finds an outpatient dialysis chair for patients on dialysis: sends the chair request and the hepatitis B/PPD results the unit asks for, and matches the shift to the ride
-  - submits prior auth on the payer portal with deadline tracking (front-loaded before weekends), drafts appeals for a clinician to sign and books the peer-to-peer
+  - submits prior auth on the payer portal with deadline tracking (front-loaded before weekends), answers requests for more information from the chart, logs the reviewer's callback, drafts appeals for a clinician to sign and books the peer-to-peer. The Insurance card shows an **authorization timeline**: a Submitted → In review → Decision → Continued stay tracker over every dated step (information submitted, pending review, more information requested, information sent, callback, denied, appeal, approved, continued stay) and what is due next
   - after a facility stay is approved, collects the facility's weekly progress and submits the continued-stay (extension) request before each review date
   - for home discharges, orders equipment and moves delivery into the caregiver's window, refers to several home health agencies at once (first to accept wins), and chases the infusion medical-benefit approval
   - books the right ride, and keeps the family updated by text; distress goes to the social worker instead of an automatic reply

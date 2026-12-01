@@ -11,8 +11,10 @@ import {
   startCoordination,
   statusTone,
   when,
+  type AuthStep,
   type Channel,
   type Coordination,
+  type LogEntry,
   type Profile,
   type Stream,
 } from "../coordinator/engine"
@@ -221,6 +223,7 @@ function Board({ patient }: { patient: Patient }) {
               {auth.map((s) => (
                 <StreamCard key={s.id} s={s} active={filter === s.id} onClick={() => setFilter(filter === s.id ? null : s.id)} />
               ))}
+              <AuthTimeline c={c} />
             </Group>
           )}
           {ride.length > 0 && (
@@ -316,6 +319,111 @@ function StreamCard({ s, active, onClick }: { s: Stream; active: boolean; onClic
         </p>
       </div>
     </button>
+  )
+}
+
+// ---- Prior-authorization timeline ---------------------------------------------------
+
+const stepInfo: Record<AuthStep | "note", { label: string; tone: keyof typeof tone; dot: string }> = {
+  submitted: { label: "Information submitted", tone: "progress", dot: "bg-[#3f5f86]" },
+  pending: { label: "Pending review", tone: "progress", dot: "bg-[#7f9bbd]" },
+  "info-requested": { label: "More information requested", tone: "warn", dot: "bg-[#d99a2b]" },
+  "info-sent": { label: "Information sent", tone: "progress", dot: "bg-[#3f5f86]" },
+  callback: { label: "Callback", tone: "warn", dot: "bg-[#b9832a]" },
+  denied: { label: "Denied", tone: "bad", dot: "bg-[#c4543d]" },
+  appeal: { label: "Appeal", tone: "warn", dot: "bg-[#d99a2b]" },
+  approved: { label: "Approved", tone: "good", dot: "bg-[#1f8a6c]" },
+  extension: { label: "Continued stay", tone: "good", dot: "bg-[#5aa98f]" },
+  note: { label: "Note", tone: "neutral", dot: "bg-[#a9b7b3]" },
+}
+
+/** Saved demos from before steps were recorded: place their entries by wording. */
+function stepOf(l: LogEntry): AuthStep | "note" {
+  if (l.step) return l.step
+  if (l.streamId === "extension") return "extension"
+  if (/^Submitted prior auth/.test(l.text)) return "submitted"
+  if (/still in clinical review/.test(l.text)) return "pending"
+  if (/asked for more information/.test(l.text)) return "info-requested"
+  if (/uploaded them/.test(l.text)) return "info-sent"
+  if (/peer-to-peer|called back/.test(l.text)) return "callback"
+  if (/appeal/i.test(l.text)) return "appeal"
+  if (/ denied/.test(l.text)) return "denied"
+  if (/ approved/.test(l.text)) return "approved"
+  return "note"
+}
+
+const stages = ["Submitted", "In review", "Decision", "Continued stay"] as const
+
+function AuthTimeline({ c }: { c: Coordination }) {
+  const auth = c.streams.find((s) => s.kind === "auth")
+  const ext = c.streams.find((s) => s.kind === "extension")
+  if (!auth || auth.status === "not-needed") return null
+  const events = c.log.filter((l) => l.streamId === "auth" || l.streamId === "extension")
+
+  // Which stage is current, and how it reads.
+  const st = auth.status
+  const current = st === "queued" ? 0 : st === "submitted" || st === "info-requested" ? 1 : st === "denied" || st === "appeal" ? 2 : ext ? 3 : 2
+  const stageTone = (i: number): keyof typeof tone =>
+    i < current ? "good" : i > current ? "neutral" : st === "denied" ? "bad" : st === "info-requested" || st === "appeal" ? "warn" : st === "approved" ? "good" : "progress"
+  const stageNote = (i: number) => {
+    if (i === 0) return events.find((l) => stepOf(l) === "submitted") ? clock(events.find((l) => stepOf(l) === "submitted")!.at) : "Queued"
+    if (i === 1) return st === "info-requested" ? "Info requested" : current > 1 ? "Done" : current === 1 ? "Pending" : ""
+    if (i === 2) return st === "approved" ? (auth.note.includes("appeal") ? "Approved on appeal" : "Approved") : st === "denied" ? "Denied" : st === "appeal" ? "On appeal" : ""
+    return ext ? (ext.status === "approved" ? "Extended" : "7 days approved") : ""
+  }
+
+  // What happens next, shown as an open dot at the end.
+  const upcoming =
+    st === "queued"
+      ? "Submitting on the payer portal"
+      : st === "info-requested"
+        ? "Uploading the requested records from the chart"
+        : st === "submitted" || st === "appeal"
+          ? `${st === "appeal" ? "Appeal decision" : "Decision"} ${auth.due ? `due ${when(auth.due)}` : "pending"}`
+          : st === "denied"
+            ? "Waiting on the clinician to sign the appeal"
+            : ext?.due
+              ? `Continued-stay review due ${when(ext.due)}`
+              : undefined
+
+  return (
+    <div className="rounded-xl border border-[#e2e9e6] bg-[#fbfcfc] p-3" aria-label="Prior authorization timeline">
+      <p className="text-[10px] font-semibold uppercase tracking-[.08em] text-[#8a9894]">Authorization timeline</p>
+      <ol className="mt-2 grid grid-cols-4 gap-1.5">
+        {stages.map((label, i) => (
+          <li key={label} className={`rounded-lg px-2 py-1.5 ${tone[stageTone(i)]} ${i === current ? "ring-1 ring-current/30" : i > current ? "opacity-70" : ""}`}>
+            <p className="flex items-center gap-1 text-[9px] font-semibold leading-tight">
+              {i < current || (i === current && st === "approved") ? <Icon name="check" size={10} className="shrink-0" /> : null}
+              {label}
+            </p>
+            <p className="mt-0.5 truncate text-[9px] opacity-80">{stageNote(i)}</p>
+          </li>
+        ))}
+      </ol>
+      <ol className="relative mt-3 space-y-2.5 border-l border-[#dfe7e4] pl-4">
+        {events.map((l, i) => {
+          const info = stepInfo[stepOf(l)]
+          return (
+            <li key={i} className="relative">
+              <span className={`absolute -left-[21px] top-1 h-2.5 w-2.5 rounded-full ring-2 ring-[#fbfcfc] ${info.dot}`} />
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span className={`rounded-full px-1.5 py-px text-[9px] font-semibold ${tone[info.tone]}`}>{info.label}</span>
+                <span className="text-[9px] text-[#8a9894]">
+                  {clock(l.at)} · {l.actor === "outside" ? "Payer" : l.actor === "staff" ? "Staff" : "Coordinator"} · {l.channel}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] leading-snug text-[#3d554f]">{l.text}</p>
+            </li>
+          )
+        })}
+        {upcoming && (
+          <li className="relative">
+            <span className="absolute -left-[21px] top-1 h-2.5 w-2.5 rounded-full border-2 border-[#9fb3ad] bg-[#fbfcfc]" />
+            <p className="text-[11px] italic leading-snug text-[#6e807b]">Next: {upcoming}</p>
+          </li>
+        )}
+      </ol>
+    </div>
   )
 }
 

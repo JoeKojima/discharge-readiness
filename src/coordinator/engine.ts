@@ -47,10 +47,14 @@ export type Stream = {
   attempts: number
   lastAt?: number
   note: string
+  /** When the next answer is due (prior auth decision, info reply, continued-stay review). */
+  due?: number
 }
 
 export type Actor = "agent" | "outside" | "staff" | "family"
-export type LogEntry = { at: number; streamId?: string; actor: Actor; channel: Channel; text: string }
+/** Where an insurance event sits on the prior-authorization timeline. */
+export type AuthStep = "submitted" | "pending" | "info-requested" | "info-sent" | "callback" | "denied" | "appeal" | "approved" | "extension"
+export type LogEntry = { at: number; streamId?: string; actor: Actor; channel: Channel; text: string; step?: AuthStep }
 
 export type Gate = {
   id: string
@@ -124,8 +128,8 @@ function tomorrowAt(now: number, hour: number) {
 function stream(c: Coordination, id: string) {
   return c.streams.find((s) => s.id === id)!
 }
-function log(c: Coordination, actor: Actor, channel: Channel, text: string, streamId?: string) {
-  c.log.push({ at: c.now, actor, channel, text, streamId })
+function log(c: Coordination, actor: Actor, channel: Channel, text: string, streamId?: string, step?: AuthStep) {
+  c.log.push({ at: c.now, actor, channel, text, streamId, ...(step ? { step } : {}) })
   if (streamId) {
     const s = stream(c, streamId)
     s.lastAt = c.now
@@ -400,7 +404,8 @@ function authEvent(c: Coordination, ev: Scheduled) {
     case "auth:submit": {
       s.attempts++
       const due = c.now + payer.turnaroundHours * HOUR
-      log(c, "agent", "portal", `Submitted prior auth for ${c.profile.destination} on ${payer.portal} with the clinical packet. Decision due ${when(due)}`, s.id)
+      log(c, "agent", "portal", `Submitted prior auth for ${c.profile.destination} on ${payer.portal} with the clinical packet. Decision due ${when(due)}`, s.id, "submitted")
+      s.due = due
       const dow = new Date(c.now).getDay()
       if (dow === 4 || dow === 5)
         log(c, "agent", "system", "Submitted before the Friday cutoff so the review doesn't stall over the weekend", s.id)
@@ -411,12 +416,27 @@ function authEvent(c: Coordination, ev: Scheduled) {
     }
     case "auth:check":
       if (s.status !== "submitted") return
-      log(c, "agent", "portal", `Checked ${payer.portal}: still in clinical review`, s.id)
+      if (rand(c, "auth:more-info") < 0.6) {
+        log(c, "outside", "portal", `${payer.family} asked for more information: the latest PT evaluation and the last 24 hours of nursing notes`, s.id, "info-requested")
+        set(c, s.id, "info-requested", "More information requested · reply within 24 h")
+        schedule(c, 1, s.id, "auth:info")
+      } else log(c, "agent", "portal", `Checked ${payer.portal}: still in clinical review`, s.id, "pending")
+      break
+    case "auth:info":
+      if (s.status !== "info-requested") return
+      log(c, "agent", "portal", `Pulled the PT evaluation and nursing notes from the chart and uploaded them on ${payer.portal}`, s.id, "info-sent")
+      set(c, s.id, "submitted", `Information sent · decision due ${s.due ? when(s.due) : "soon"}`)
+      schedule(c, 3, s.id, "auth:callback")
+      break
+    case "auth:callback":
+      if (s.status !== "submitted") return
+      log(c, "outside", "phone", `${payer.family}'s nurse reviewer called back: the added notes were received and the case is with the medical director`, s.id, "callback")
       break
     case "auth:decision":
+      if (s.status === "info-requested") return schedule(c, 2, s.id, "auth:decision")
       if (s.status !== "submitted") return
       if (rand(c, "auth:deny") < 0.4) {
-        log(c, "outside", "portal", `${payer.family} denied: "skilled need not demonstrated for ${c.profile.destination}"`, s.id)
+        log(c, "outside", "portal", `${payer.family} denied: "skilled need not demonstrated for ${c.profile.destination}"`, s.id, "denied")
         set(c, s.id, "denied", "Denied · appeal drafted for review")
         c.gates.push({
           id: "appeal",
@@ -430,7 +450,7 @@ function authEvent(c: Coordination, ev: Scheduled) {
       } else approveAuth(c)
       break
     case "auth:p2p":
-      log(c, "agent", "phone", `Booked a peer-to-peer with ${payer.family}'s medical director for Dr. Chen, ${when(tomorrowAt(c.now, 9))}`, s.id)
+      log(c, "agent", "phone", `Booked a peer-to-peer callback with ${payer.family}'s medical director for Dr. Chen, ${when(tomorrowAt(c.now, 9))}`, s.id, "callback")
       break
     case "auth:appeal-decision":
       approveAuth(c, true)
@@ -450,7 +470,8 @@ function keepDateAfterAuth(c: Coordination) {
 
 function approveAuth(c: Coordination, onAppeal = false) {
   keepDateAfterAuth(c)
-  log(c, "outside", "portal", `${payerFamily(c.profile.coverage)} approved ${c.profile.destination}${onAppeal ? " on appeal" : ""}`, "auth")
+  log(c, "outside", "portal", `${payerFamily(c.profile.coverage)} approved ${c.profile.destination}${onAppeal ? " on appeal" : ""}`, "auth", "approved")
+  stream(c, "auth").due = undefined
   set(c, "auth", "approved", onAppeal ? "Approved on appeal" : "Approved")
   notifyFamily(c, `Insurance approved ${firstName(c)}'s ${c.profile.destination === "Home with services" ? "home services" : "stay"}.`)
   startTransport(c)
@@ -465,7 +486,8 @@ function startExtension(c: Coordination) {
   const due = c.admission.at + 6 * 24 * HOUR
   addStream(c, { id: "extension", kind: "extension", label: "Weekly extension request", party: `${payerFamily(c.profile.coverage)} via ${c.admission.party}`, channel: "portal" })
   set(c, "extension", "queued", `Approved for 7 days · first review due ${when(due)}`)
-  log(c, "agent", "system", `${payerFamily(c.profile.coverage)} approved 7 days; the first continued-stay review is due ${when(due)}`, "extension")
+  log(c, "agent", "system", `${payerFamily(c.profile.coverage)} approved 7 days; the first continued-stay review is due ${when(due)}`, "extension", "extension")
+  stream(c, "extension").due = due
   c.queue.push({ at: due - 24 * HOUR, streamId: "extension", type: "ext:progress" })
 }
 
@@ -474,20 +496,21 @@ function extensionEvent(c: Coordination, ev: Scheduled) {
   const fac = c.admission?.party ?? "the facility"
   switch (ev.type) {
     case "ext:progress":
-      log(c, "agent", "email", `Asked ${fac} for this week's PT/OT progress and nursing summary for the extension request`, s.id)
+      log(c, "agent", "email", `Asked ${fac} for this week's PT/OT progress and nursing summary for the extension request`, s.id, "extension")
       set(c, s.id, "sent", "Collecting this week's progress")
       schedule(c, 4, s.id, "ext:submit")
       break
     case "ext:submit":
       log(c, "outside", "email", `${fac} sent progress: walking 120 ft with a walker (up from 15 ft), transfers down to one-person assist`, s.id)
-      log(c, "agent", "portal", `Drafted the extension request from the progress notes and submitted it on ${payers[payerFamily(c.profile.coverage)].portal}`, s.id)
+      log(c, "agent", "portal", `Drafted the extension request from the progress notes and submitted it on ${payers[payerFamily(c.profile.coverage)].portal}`, s.id, "extension")
       set(c, s.id, "submitted", "Extension submitted with progress report")
       schedule(c, 18, s.id, "ext:decision")
       break
     case "ext:decision": {
       const next = c.now + 7 * 24 * HOUR
-      log(c, "outside", "portal", `${payerFamily(c.profile.coverage)} approved 7 more days`, s.id)
+      log(c, "outside", "portal", `${payerFamily(c.profile.coverage)} approved 7 more days`, s.id, "extension")
       set(c, s.id, "approved", `Extended 7 days · next review ${when(next)}`)
+      s.due = next
       break
     }
   }
@@ -533,10 +556,12 @@ export function approveAppeal(c0: Coordination, text: string): Coordination {
   resolve(c, "appeal")
   const g = c.gates.find((x) => x.id === "appeal")
   if (g) g.draft = text
-  log(c, "staff", "system", "Dr. Chen reviewed and signed the appeal", "auth")
-  log(c, "agent", "portal", "Submitted the signed appeal with the skilled-need justification", "auth")
+  log(c, "staff", "system", "Dr. Chen reviewed and signed the appeal", "auth", "appeal")
+  log(c, "agent", "portal", "Submitted the signed appeal with the skilled-need justification", "auth", "appeal")
   set(c, "auth", "appeal", "Appeal submitted")
-  schedule(c, payers[payerFamily(c.profile.coverage)].turnaroundHours * 0.5, "auth", "auth:appeal-decision")
+  const hours = payers[payerFamily(c.profile.coverage)].turnaroundHours * 0.5
+  stream(c, "auth").due = c.now + hours * HOUR
+  schedule(c, hours, "auth", "auth:appeal-decision")
   return c
 }
 
